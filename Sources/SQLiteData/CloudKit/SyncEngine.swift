@@ -2261,16 +2261,35 @@
                   let recordType = permissionFailedRecordTypes[recordID],
                   let table = tablesByName[recordType]
                 else { return }
-                func open<T>(_: some SynchronizableTable<T>) async throws {
+                // NB: iCloud has never had this record: it was written here under a share this
+                //     device still believed writable. The row is the only copy of what was
+                //     written, so it is never deleted. The delegate may give it a home it can be
+                //     sent to; otherwise it is kept, left unsent, and reported.
+                func open<T>(_: some SynchronizableTable<T>) async throws -> Bool {
                   try await userDatabase.write { db in
-                    try T
-                      .unscoped
-                      .where { #sql("\($0.primaryKey) = \(bind: recordPrimaryKey)") }
-                      .delete()
-                      .execute(db)
+                    try $_isSynchronizingChanges.withValue(false) {
+                      try delegate?.syncEngine(
+                        self,
+                        refusedNewRecord: recordID,
+                        tableName: T.tableName,
+                        primaryKey: recordPrimaryKey,
+                        in: db
+                      ) ?? false
+                    }
                   }
                 }
-                try await open(table)
+                if try await open(table) {
+                  // NB: A row moved to another zone is deleted from the zone it left, where
+                  //     iCloud never had it.
+                  syncEngine.state.remove(pendingRecordZoneChanges: [.deleteRecord(recordID)])
+                } else {
+                  reportIssue(
+                    """
+                    iCloud refused a new record for lack of permission: \
+                    \(recordID.recordName). The row is kept and left unsent.
+                    """
+                  )
+                }
               }
             }
           }
