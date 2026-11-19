@@ -10,6 +10,7 @@
   @TaskLocal package var quota = Int.max
   @TaskLocal package var rateLimit = Int.max
   @TaskLocal package var rateLimitDuration = Duration.seconds(1)
+  @TaskLocal package var additionalTables: [any SynchronizableTable] = []
   @available(iOS 17, macOS 14, tvOS 17, watchOS 10, *)
   @TaskLocal package var syncEngineDelegate: (any SyncEngineDelegate)? = nil
 #endif
