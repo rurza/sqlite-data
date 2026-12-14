@@ -556,7 +556,11 @@
             previousRecordTypeByTableName: previousRecordTypeByTableName,
             currentRecordTypeByTableName: currentRecordTypeByTableName
           )
-          try await fillInHierarchicalParents()
+          // NB: Filling in parents is a repair, and its failure must not keep the record types
+          //     from being cached, or every launch would upload the whole library again.
+          await withErrorReporting(.sqliteDataCloudKitFailure) {
+            try await fillInHierarchicalParents()
+          }
           try await cacheUserTables(recordTypes: currentRecordTypes)
         }
       }
