@@ -2090,23 +2090,26 @@
       }
       var permissionFailedRecordTypes: [CKRecord.ID: String] = [:]
       // NB: Saves that failed for a reason that is not retried. A row of a table that references
-      //     itself is not sent again behind a parent among them, which would fail the same way. A
-      //     save refused for the quota is not among them: it waits with the pending changes.
+      //     itself is not sent again behind a parent among them, which would fail the same way.
       let droppedRecordIDs = Set(
         failedRecordSaves.compactMap { failedRecord, error -> CKRecord.ID? in
           switch error.code {
           case .serverRecordChanged, .zoneNotFound, .unknownItem, .referenceViolation,
-            .batchRequestFailed, .quotaExceeded:
+            .batchRequestFailed:
             return nil
           default:
             return failedRecord.recordID
           }
         }
       )
-      // NB: Whether iCloud refused any save of this batch for want of room. A row of a table that
-      //     references itself and refused for lacking its parent then waits with the pending
-      //     changes too, and goes up once there is room, behind the parent that waits there.
-      let quotaWasExceeded = failedRecordSaves.contains { $0.1.code == .quotaExceeded }
+      // NB: Whether iCloud is out of room for this database: it refused a save of this batch for
+      //     the quota, or of an earlier one and has saved nothing since. A parent refused for the
+      //     quota waits with the pending changes, to go up once there is room. A row refused for
+      //     lacking its parent meanwhile waits there too, behind it, rather than being deleted,
+      //     moved or sent again ahead of it.
+      let quotaIsExceeded =
+        failedRecordSaves.contains { $0.1.code == .quotaExceeded }
+        || quotaExceeded.withValue { $0[syncEngine.database.databaseScope] ?? false }
       for (failedRecord, error) in failedRecordSaves {
         func clearServerRecord() async {
           await withErrorReporting(.sqliteDataCloudKitFailure) {
@@ -2147,25 +2150,25 @@
           else {
             continue
           }
+          if quotaIsExceeded {
+            await withErrorReporting(.sqliteDataCloudKitFailure) {
+              try await userDatabase.write { db in
+                try PendingRecordZoneChange.insert {
+                  PendingRecordZoneChange(
+                    .saveRecord(failedRecord.recordID),
+                    databaseScope: failedRecord.recordID.zoneID.databaseScope
+                  )
+                }
+                .execute(db)
+              }
+            }
+            continue
+          }
           // NB: A row of a table that references itself is never deleted for a parent CloudKit
           //     does not have: the row may hold a whole subtree, moved there on purpose. Its
           //     parent is sent again with it when this device still has the parent, and otherwise
           //     the row is moved to the top of its hierarchy.
           if foreignKey.table == table.base.tableName {
-            if quotaWasExceeded {
-              await withErrorReporting(.sqliteDataCloudKitFailure) {
-                try await userDatabase.write { db in
-                  try PendingRecordZoneChange.insert {
-                    PendingRecordZoneChange(
-                      .saveRecord(failedRecord.recordID),
-                      databaseScope: failedRecord.recordID.zoneID.databaseScope
-                    )
-                  }
-                  .execute(db)
-                }
-              }
-              continue
-            }
             let recordIDsToSave = await withErrorReporting(.sqliteDataCloudKitFailure) {
               try await resolveHierarchicalReferenceViolation(
                 table: table,

@@ -473,6 +473,40 @@
           """
         }
       }
+
+      /// Over the quota, a list refused for want of room waits to go up once there is room, and
+      /// a reminder refused in the same batch for lacking it waits behind it. It is never
+      /// deleted, here or in iCloud, for a parent that is still coming.
+      @available(iOS 17, macOS 14, tvOS 17, watchOS 10, *)
+      @Test func childWaitsBehindAParentRefusedForTheQuota() async throws {
+        try await userDatabase.userWrite { db in
+          try db.seed {
+            RemindersList(id: 1, title: "Personal")
+            Reminder(id: 1, title: "Get milk", remindersListID: 1)
+          }
+        }
+        try await syncEngine.processPendingRecordZoneChanges(scope: .private)
+        let list = try syncEngine.private.database.record(for: RemindersList.recordID(for: 1))
+        let reminder = try syncEngine.private.database.record(for: Reminder.recordID(for: 1))
+
+        await syncEngine.handleSentRecordZoneChanges(
+          failedRecordSaves: [
+            (list, CKError(.quotaExceeded)),
+            (reminder, CKError(.referenceViolation)),
+          ],
+          syncEngine: syncEngine.private
+        )
+
+        #expect(
+          try await userDatabase.read { db in try Reminder.all.fetchAll(db) }
+            == [Reminder(id: 1, title: "Get milk", remindersListID: 1)]
+        )
+        #expect(syncEngine.private.state.pendingRecordZoneChanges.isEmpty)
+
+        try await syncEngine.sendChanges()
+        #expect(try syncEngine.private.database.record(for: Reminder.recordID(for: 1)).recordID
+          == Reminder.recordID(for: 1))
+      }
     }
   }
 #endif

@@ -265,6 +265,35 @@
         )
       }
 
+      /// The parent was refused for the quota in an earlier batch, and iCloud has saved nothing
+      /// since. The row refused for lacking it waits behind it, and is not set loose.
+      @available(iOS 17, macOS 14, tvOS 17, watchOS 10, *)
+      @Test func rowWaitsBehindAParentRefusedForTheQuotaEarlier() async throws {
+        try await seedHierarchy()
+        let one = try syncEngine.private.database.record(for: Folder.recordID(for: 1))
+        let two = try syncEngine.private.database.record(for: Folder.recordID(for: 2))
+
+        await syncEngine.handleSentRecordZoneChanges(
+          failedRecordSaves: [(one, CKError(.quotaExceeded))],
+          syncEngine: syncEngine.private
+        )
+        await syncEngine.handleSentRecordZoneChanges(
+          failedRecordSaves: [(two, CKError(.referenceViolation))],
+          syncEngine: syncEngine.private
+        )
+
+        #expect(try await localFolders().map(\.parentID) == [nil, 1, 2])
+        #expect(syncEngine.private.state.pendingRecordZoneChanges.isEmpty)
+        let waiting = try await syncEngine.metadatabase.read { db in
+          try PendingRecordZoneChange.select(\.pendingRecordZoneChange).fetchAll(db)
+        }
+        #expect(
+          waiting == [.saveRecord(Folder.recordID(for: 1)), .saveRecord(Folder.recordID(for: 2))]
+        )
+
+        try await syncEngine.sendChanges()
+      }
+
       /// Changes kept in the database, child first, still go up parent first: their parents are
       /// read once they are in the engine's state.
       @available(iOS 17, macOS 14, tvOS 17, watchOS 10, *)
