@@ -195,12 +195,19 @@
                 return
               }
 
+              // NB: Parents can form a ring — two moves, each legal where it was made — and the
+              //     walk stops at the first record it has already passed rather than going round
+              //     for ever.
               func root(of record: CKRecord) -> CKRecord {
-                guard let parent = record.parent
-                else { return record }
-                return (state.storage[parent.recordID.zoneID]?.records[parent.recordID]).map(
-                  root
-                ) ?? record
+                var record = record
+                var visited: Set<CKRecord.ID> = [record.recordID]
+                while let parent = record.parent,
+                  let parentRecord = state.storage[parent.recordID.zoneID]?.records[parent.recordID],
+                  visited.insert(parentRecord.recordID).inserted
+                {
+                  record = parentRecord
+                }
+                return record
               }
               func share(for rootRecord: CKRecord) -> CKShare? {
                 for (_, record) in state.storage[rootRecord.recordID.zoneID]?.records ?? [:] {
