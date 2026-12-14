@@ -265,6 +265,38 @@
         )
       }
 
+      /// Changes kept in the database, child first, still go up parent first: their parents are
+      /// read once they are in the engine's state.
+      @available(iOS 17, macOS 14, tvOS 17, watchOS 10, *)
+      @Test func waitingChangesGoUpParentFirst() async throws {
+        try await userDatabase.userWrite { db in
+          try db.seed {
+            Folder(id: 1, title: "Home")
+            Folder(id: 2, title: "Kitchen", parentID: 1)
+            Folder(id: 3, title: "Tiles", parentID: 2)
+          }
+        }
+        let pending = syncEngine.private.state.pendingRecordZoneChanges
+        syncEngine.private.state.remove(pendingRecordZoneChanges: pending)
+        try await userDatabase.write { db in
+          try PendingRecordZoneChange.insert {
+            for change in pending.reversed() {
+              PendingRecordZoneChange(change, databaseScope: .private)
+            }
+          }
+          .execute(db)
+        }
+
+        let batch = await syncEngine.nextRecordZoneChangeBatch(syncEngine: syncEngine.private)
+        #expect(
+          batch?.recordsToSave.map(\.recordID) == [
+            Folder.recordID(for: 1),
+            Folder.recordID(for: 2),
+            Folder.recordID(for: 3),
+          ]
+        )
+      }
+
       // MARK: - A table that gained its reference to itself
 
       /// The rows were synchronized by a build whose table had no reference to itself, so their

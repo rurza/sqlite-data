@@ -1212,6 +1212,11 @@
       options: CKSyncEngine.SendChangesOptions = CKSyncEngine.SendChangesOptions(scope: .all),
       syncEngine: any SyncEngineProtocol
     ) async -> CKSyncEngine.RecordZoneChangeBatch? {
+      // NB: The changes kept in the database go into the engine's state first, so that the parents
+      //     of the rows among them are read too.
+      await withErrorReporting(.sqliteDataCloudKitFailure) {
+        try await enqueueLocallyPendingChanges(scope: syncEngine.database.databaseScope)
+      }
       // NB: Read before 'pendingRecordZoneChanges', which forgets the metadata of deleted records.
       let parentRecordNames = await selfReferencingParentRecordNames(
         for: syncEngine.state.pendingRecordZoneChanges.filter(options.scope.contains)
