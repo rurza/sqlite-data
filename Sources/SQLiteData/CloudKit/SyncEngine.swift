@@ -1638,7 +1638,7 @@
                 //     ever under a parent it no longer has, which no other device can apply.
                 let looseRecordPrimaryKeys = try childrenLeftBehind(
                   table: synchronizableTable,
-                  deletedRecordIDs: recordIDs,
+                  deletedRecordIDs: Array(recordIDs),
                   db: db
                 )
 
@@ -2617,6 +2617,10 @@
 
   @available(macOS 14, iOS 17, tvOS 17, watchOS 10, *)
   extension CKSyncEngine.PendingRecordZoneChange {
+    var isSave: Bool {
+      if case .saveRecord = self { true } else { false }
+    }
+
     var id: CKRecord.ID? {
       switch self {
       case .saveRecord(let id):
@@ -2646,10 +2650,6 @@
       @unknown default:
         return nil
       }
-    }
-
-    var isSave: Bool {
-      if case .saveRecord = self { true } else { false }
     }
   }
 
