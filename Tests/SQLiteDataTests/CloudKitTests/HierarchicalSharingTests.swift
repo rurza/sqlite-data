@@ -148,7 +148,7 @@
       }
 
       @available(iOS 17, macOS 14, tvOS 17, watchOS 10, *)
-      @Test func sendParentsBeforeChildren() async throws {
+      @Test func sendHierarchyParentsBeforeChildren() async throws {
         try await userDatabase.userWrite { db in
           try db.seed {
             Folder(id: 1, title: "Home")
