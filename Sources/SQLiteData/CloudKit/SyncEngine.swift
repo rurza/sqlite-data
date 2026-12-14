@@ -2094,6 +2094,10 @@
           }
         }
       )
+      // NB: Whether iCloud refused any save of this batch for want of room. A row of a table that
+      //     references itself and refused for lacking its parent then waits with the pending
+      //     changes too, and goes up once there is room, behind the parent that waits there.
+      let quotaWasExceeded = failedRecordSaves.contains { $0.1.code == .quotaExceeded }
       for (failedRecord, error) in failedRecordSaves {
         func clearServerRecord() async {
           await withErrorReporting(.sqliteDataCloudKitFailure) {
@@ -2139,6 +2143,20 @@
           //     parent is sent again with it when this device still has the parent, and otherwise
           //     the row is moved to the top of its hierarchy.
           if foreignKey.table == table.base.tableName {
+            if quotaWasExceeded {
+              await withErrorReporting(.sqliteDataCloudKitFailure) {
+                try await userDatabase.write { db in
+                  try PendingRecordZoneChange.insert {
+                    PendingRecordZoneChange(
+                      .saveRecord(failedRecord.recordID),
+                      databaseScope: failedRecord.recordID.zoneID.databaseScope
+                    )
+                  }
+                  .execute(db)
+                }
+              }
+              continue
+            }
             let recordIDsToSave = await withErrorReporting(.sqliteDataCloudKitFailure) {
               try await resolveHierarchicalReferenceViolation(
                 table: table,

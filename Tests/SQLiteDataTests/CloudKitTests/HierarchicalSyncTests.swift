@@ -221,7 +221,7 @@
 
         await syncEngine.handleSentRecordZoneChanges(
           failedRecordSaves: [
-            (one, CKError(.quotaExceeded)),
+            (one, CKError(.invalidArguments)),
             (two, CKError(.referenceViolation)),
           ],
           syncEngine: syncEngine.private
@@ -229,6 +229,40 @@
 
         #expect(try await localFolders().count == 3)
         #expect(syncEngine.private.state.pendingRecordZoneChanges.isEmpty)
+      }
+
+      /// A parent refused for want of room is not dropped: it waits with the pending changes
+      /// until there is room. A row refused in the same batch for lacking it waits there too,
+      /// rather than being sent again ahead of it, and is never moved or deleted.
+      @available(iOS 17, macOS 14, tvOS 17, watchOS 10, *)
+      @Test func rowWaitsBehindAParentRefusedForTheQuota() async throws {
+        try await seedHierarchy()
+        let one = try syncEngine.private.database.record(for: Folder.recordID(for: 1))
+        let two = try syncEngine.private.database.record(for: Folder.recordID(for: 2))
+
+        await syncEngine.handleSentRecordZoneChanges(
+          failedRecordSaves: [
+            (one, CKError(.quotaExceeded)),
+            (two, CKError(.referenceViolation)),
+          ],
+          syncEngine: syncEngine.private
+        )
+
+        #expect(try await localFolders().map(\.parentID) == [nil, 1, 2])
+        #expect(syncEngine.private.state.pendingRecordZoneChanges.isEmpty)
+        let waiting = try await syncEngine.metadatabase.read { db in
+          try PendingRecordZoneChange.select(\.pendingRecordZoneChange).fetchAll(db)
+        }
+        #expect(
+          waiting == [.saveRecord(Folder.recordID(for: 1)), .saveRecord(Folder.recordID(for: 2))]
+        )
+
+        // Room again: both go up, the row still under its parent.
+        try await syncEngine.sendChanges()
+        #expect(
+          try syncEngine.private.database.record(for: Folder.recordID(for: 2)).parent?.recordID
+            == Folder.recordID(for: 1)
+        )
       }
 
       // MARK: - A table that gained its reference to itself
