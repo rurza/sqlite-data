@@ -481,9 +481,8 @@
     /// cancellation is done, so it is safe to call ``stop()`` immediately after, in the same
     /// synchronous step. Engines created by a later ``start()`` are not affected.
     ///
-    /// > Important: A record whose save is cancelled is not queued again by SQLiteData, so a cancelled
-    /// send may leave an edit unsent. Prefer to call this method while ``isSendingChanges`` is
-    /// `false`.
+    /// > Note: A save or a deletion that is cancelled is queued again, and sent by the next send, unless
+    /// its record was changed again in the meantime.
     ///
     /// - Returns: A task that finishes once CloudKit has taken the request. As `CKSyncEngine`
     ///   documents, operations can still complete after that. ``isFetchingChanges`` turns `false`
@@ -2139,6 +2138,12 @@
         syncEngine.state.add(pendingDatabaseChanges: newPendingDatabaseChanges)
         syncEngine.state.add(pendingRecordZoneChanges: newPendingRecordZoneChanges)
       }
+      let wasCancelled =
+        failedRecordSaves.contains { $0.error.code == .operationCancelled }
+        || failedRecordDeletes.values.contains { $0.code == .operationCancelled }
+      let recordIDsWithNewerChanges = Set(
+        wasCancelled ? syncEngine.state.pendingRecordZoneChanges.compactMap(\.id) : []
+      )
       var permissionFailedRecordTypes: [CKRecord.ID: String] = [:]
       // NB: Saves that failed for a reason that is not retried. A row of a table that references
       //     itself is not sent again behind a parent among them, which would fail the same way.
@@ -2146,7 +2151,7 @@
         failedRecordSaves.compactMap { failedRecord, error -> CKRecord.ID? in
           switch error.code {
           case .serverRecordChanged, .zoneNotFound, .unknownItem, .referenceViolation,
-            .batchRequestFailed:
+            .batchRequestFailed, .operationCancelled:
             return nil
           default:
             return failedRecord.recordID
@@ -2297,6 +2302,13 @@
           newPendingRecordZoneChanges.append(.saveRecord(failedRecord.recordID))
           break
 
+        case .operationCancelled:
+          // NB: A send ended by 'cancelOperations' is only put off. A change of the record made
+          //     while the send was out is the newer one, and is what is sent.
+          if !recordIDsWithNewerChanges.contains(failedRecord.recordID) {
+            newPendingRecordZoneChanges.append(.saveRecord(failedRecord.recordID))
+          }
+
         case .quotaExceeded:
           await withErrorReporting {
             try await userDatabase.write { db in
@@ -2311,8 +2323,7 @@
           }
 
         case .networkFailure, .networkUnavailable, .zoneBusy, .serviceUnavailable,
-          .notAuthenticated, .operationCancelled,
-          .internalError, .partialFailure, .badContainer, .requestRateLimited, .missingEntitlement,
+          .notAuthenticated, .internalError, .partialFailure, .badContainer, .requestRateLimited, .missingEntitlement,
           .invalidArguments, .resultsTruncated, .assetFileNotFound,
           .assetFileModified, .incompatibleVersion, .constraintViolation, .changeTokenExpired,
           .badDatabase, .limitExceeded, .userDeletedZone, .tooManyParticipants,
@@ -2395,8 +2406,12 @@
               case .batchRequestFailed:
                 syncEngine.state.add(pendingRecordZoneChanges: [.deleteRecord(failedRecordID)])
                 break
+              case .operationCancelled:
+                if !recordIDsWithNewerChanges.contains(failedRecordID) {
+                  syncEngine.state.add(pendingRecordZoneChanges: [.deleteRecord(failedRecordID)])
+                }
               case .networkFailure, .networkUnavailable, .zoneBusy, .serviceUnavailable,
-                .notAuthenticated, .operationCancelled, .internalError, .partialFailure,
+                .notAuthenticated, .internalError, .partialFailure,
                 .badContainer, .requestRateLimited, .missingEntitlement, .invalidArguments,
                 .resultsTruncated, .assetFileNotFound, .assetFileModified, .incompatibleVersion,
                 .constraintViolation, .changeTokenExpired, .badDatabase, .quotaExceeded,

@@ -88,6 +88,78 @@
         #expect(syncEngine.private._cancelOperationsCount.value == 0)
         #expect(syncEngine.shared._cancelOperationsCount.value == 0)
       }
+
+      @available(iOS 17, macOS 14, tvOS 17, watchOS 10, *)
+      @Test func aCancelledSaveIsQueuedAgain() async throws {
+        try await userDatabase.userWrite { db in
+          try db.seed { RemindersList(id: 1, title: "Personal") }
+        }
+        let recordID = RemindersList.recordID(for: 1)
+        let batch = await syncEngine.nextRecordZoneChangeBatch(syncEngine: syncEngine.private)
+        let record = try #require(batch?.recordsToSave.first)
+        #expect(syncEngine.private.state.pendingRecordZoneChanges.isEmpty)
+
+        await syncEngine.handleSentRecordZoneChanges(
+          failedRecordSaves: [(record: record, error: CKError(.operationCancelled))],
+          syncEngine: syncEngine.private
+        )
+
+        #expect(syncEngine.private.state.pendingRecordZoneChanges == [.saveRecord(recordID)])
+        try await syncEngine.processPendingRecordZoneChanges(scope: .private)
+        #expect(try syncEngine.private.database.record(for: recordID).recordID == recordID)
+      }
+
+      @available(iOS 17, macOS 14, tvOS 17, watchOS 10, *)
+      @Test func aCancelledDeleteIsQueuedAgain() async throws {
+        try await userDatabase.userWrite { db in
+          try db.seed { RemindersList(id: 1, title: "Personal") }
+        }
+        try await syncEngine.processPendingRecordZoneChanges(scope: .private)
+        try await userDatabase.userWrite { db in
+          try RemindersList.find(1).delete().execute(db)
+        }
+        let recordID = RemindersList.recordID(for: 1)
+        // NB: What a send in flight has taken from the state.
+        syncEngine.private.state.remove(pendingRecordZoneChanges: [.deleteRecord(recordID)])
+
+        await syncEngine.handleSentRecordZoneChanges(
+          failedRecordDeletes: [recordID: CKError(.operationCancelled)],
+          syncEngine: syncEngine.private
+        )
+
+        #expect(syncEngine.private.state.pendingRecordZoneChanges == [.deleteRecord(recordID)])
+        try await syncEngine.processPendingRecordZoneChanges(scope: .private)
+        #expect(throws: CKError.self) {
+          try self.syncEngine.private.database.record(for: recordID)
+        }
+      }
+
+      @available(iOS 17, macOS 14, tvOS 17, watchOS 10, *)
+      @Test func aCancelledChangeGivesWayToANewerOneOfTheSameRecord() async throws {
+        let (first, second) = (RemindersList.recordID(for: 1), RemindersList.recordID(for: 2))
+        try await userDatabase.userWrite { db in
+          try db.seed { RemindersList(id: 1, title: "Put back") }
+        }
+        syncEngine.private.state.add(pendingRecordZoneChanges: [.deleteRecord(second)])
+
+        await syncEngine.handleSentRecordZoneChanges(
+          failedRecordSaves: [
+            (
+              record: CKRecord(recordType: RemindersList.tableName, recordID: second),
+              error: CKError(.operationCancelled)
+            )
+          ],
+          failedRecordDeletes: [first: CKError(.operationCancelled)],
+          syncEngine: syncEngine.private
+        )
+
+        #expect(
+          syncEngine.private.state.pendingRecordZoneChanges == [
+            .saveRecord(first), .deleteRecord(second),
+          ]
+        )
+        try await syncEngine.processPendingRecordZoneChanges(scope: .private)
+      }
     }
   }
 #endif
