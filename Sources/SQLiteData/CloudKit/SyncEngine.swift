@@ -36,6 +36,9 @@
     /// The engines ``stop()`` dropped that something else still holds, which is what an operation
     /// in flight does. Held weakly, so that an idle engine is let go of and never syncs again.
     private let stoppedSyncEngines = LockIsolated<[WeakSyncEngine]>([])
+    /// The engines with a fetched change the database refused. Once such an engine is stopped, its
+    /// state is not saved again: see ``canSaveState(of:)``.
+    private let syncEnginesWithLostChanges = LockIsolated<[WeakSyncEngine]>([])
     package let defaultZone: CKRecordZone
     package let delegate: (any SyncEngineDelegate)?
     /// The parents of rows of a table that references itself that were sent again, in this
@@ -497,6 +500,29 @@
             group.addTask { await syncEngine.cancelOperations() }
           }
         }
+      }
+    }
+
+    private func fetchedChangeWasLost(by syncEngine: any SyncEngineProtocol) {
+      syncEnginesWithLostChanges.withValue {
+        $0.removeAll { $0.syncEngine == nil || $0.syncEngine === syncEngine }
+        $0.append(WeakSyncEngine(syncEngine: syncEngine))
+      }
+    }
+
+    /// Whether what an engine says of its position may be written down.
+    ///
+    /// An engine's fetch can outlive ``stop()``, and a database suspended with the app refuses
+    /// what it brings. The engine does not know, and its next state is past the refused changes:
+    /// saved once the database is awake again, it would have the engine started next go on from
+    /// there, and those changes would never be fetched again. So a stopped engine that lost a
+    /// change has its state ignored, and the next engine fetches from before the loss. A running
+    /// engine goes on saving its state whatever was refused.
+    private func canSaveState(of syncEngine: any SyncEngineProtocol) -> Bool {
+      guard !runningSyncEngines.contains(where: { $0 === syncEngine })
+      else { return true }
+      return syncEnginesWithLostChanges.withValue { syncEngines in
+        !syncEngines.contains { $0.syncEngine === syncEngine }
       }
     }
 
@@ -1577,6 +1603,8 @@
     ) async {
       await withErrorReporting(.sqliteDataCloudKitFailure) {
         try await userDatabase.write { db in
+          guard canSaveState(of: syncEngine)
+          else { return }
           try StateSerialization.upsert {
             StateSerialization.Draft(
               scope: syncEngine.database.databaseScope,
@@ -1613,8 +1641,10 @@
             return defaultZoneDeleted
           }
         }
-        ?? false
-      if defaultZoneDeleted {
+      if defaultZoneDeleted == nil {
+        fetchedChangeWasLost(by: syncEngine)
+      }
+      if defaultZoneDeleted == true {
         syncEngine.state.add(pendingDatabaseChanges: [.saveZone(self.defaultZone)])
       }
       @Sendable
@@ -1734,24 +1764,35 @@
                   }
               }
             }
-            if let looseRecordIDs, !looseRecordIDs.isEmpty {
+            guard let looseRecordIDs
+            else {
+              fetchedChangeWasLost(by: syncEngine)
+              return
+            }
+            if !looseRecordIDs.isEmpty {
               syncEngine.state.add(pendingRecordZoneChanges: looseRecordIDs.map { .saveRecord($0) })
             }
           }
           await open(table)
         } else if recordType == CKRecord.SystemType.share {
-          await withErrorReporting(.sqliteDataCloudKitFailure) {
+          let deleted: Void? = await withErrorReporting(.sqliteDataCloudKitFailure) {
             try await deleteShares(shareRecordIDs: recordIDs)
+          }
+          if deleted == nil {
+            fetchedChangeWasLost(by: syncEngine)
           }
         } else {
           // NB: Deleting a record from a table we do not currently recognize.
-          await withErrorReporting(.sqliteDataCloudKitFailure) {
+          let deleted: Void? = await withErrorReporting(.sqliteDataCloudKitFailure) {
             try await userDatabase.write { db in
               try SyncMetadata
                 .findAll(recordIDs)
                 .delete()
                 .execute(db)
             }
+          }
+          if deleted == nil {
+            fetchedChangeWasLost(by: syncEngine)
           }
         }
       }
@@ -1857,7 +1898,7 @@
       }
       let modifications = orderedModifications
 
-      let (fetchedShares, shareRecordIDs): ([CKShare], Set<CKRecord.ID>) =
+      let written: ([CKShare], Set<CKRecord.ID>)? =
         await withErrorReporting(.sqliteDataCloudKitFailure) {
           try await userDatabase.write { db in
             var fetchedShares: [CKShare] = []
@@ -1876,7 +1917,10 @@
             return (fetchedShares, shareRecordIDs)
           }
         }
-        ?? ([], [])
+      if written == nil {
+        fetchedChangeWasLost(by: syncEngine)
+      }
+      let (fetchedShares, shareRecordIDs) = written ?? ([], [])
 
       var shares = fetchedShares
       try? await syncEngine.database.records(for: Array(shareRecordIDs)) { results in
@@ -1890,8 +1934,11 @@
       await withTaskGroup(of: Void.self) { group in
         for share in shares {
           group.addTask {
-            await withErrorReporting(.sqliteDataCloudKitFailure) {
+            let cached: Void? = await withErrorReporting(.sqliteDataCloudKitFailure) {
               try await self.cacheShare(share)
+            }
+            if cached == nil {
+              self.fetchedChangeWasLost(by: syncEngine)
             }
           }
         }
