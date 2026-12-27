@@ -33,6 +33,9 @@
     package let tablesByOrder: [String: Int]
     let foreignKeysByTableName: [String: [ForeignKey]]
     package let syncEngines = LockIsolated<SyncEngines>(SyncEngines())
+    /// The engines ``stop()`` dropped that something else still holds, which is what an operation
+    /// in flight does. Held weakly, so that an idle engine is let go of and never syncs again.
+    private let stoppedSyncEngines = LockIsolated<[WeakSyncEngine]>([])
     package let defaultZone: CKRecordZone
     package let delegate: (any SyncEngineDelegate)?
     /// The parents of rows of a table that references itself that were sent again, in this
@@ -441,6 +444,9 @@
     ///
     /// All edits made after stopping the sync engine will not be synchronized to CloudKit.
     /// You must start the sync engine again using ``start()`` to synchronize the changes.
+    ///
+    /// > Note: Stopping does not end a fetch or a send already in flight. It goes on, and its
+    /// changes are still written to the database. Use ``cancelOperations()`` to end it.
     public func stop() {
       guard isRunning else { return }
       #if DEBUG && canImport(DeveloperToolsSupport)
@@ -449,10 +455,55 @@
           $0 = nil
         }
       #endif
+      // NB: Remembered before they are dropped, so that a cancellation never misses them.
+      let running = runningSyncEngines.map(WeakSyncEngine.init)
+      stoppedSyncEngines.withValue {
+        $0.removeAll { $0.syncEngine == nil }
+        $0 += running
+      }
       observationRegistrar.withMutation(of: self, keyPath: \.isRunning) {
         syncEngines.withValue {
           $0 = SyncEngines()
         }
+      }
+    }
+
+    /// Cancels every fetch and send in flight or scheduled, in both the private and the shared
+    /// database.
+    ///
+    /// Use this method to end work that ``stop()`` leaves running, for example when the system is
+    /// about to suspend your app in the middle of a long download. What was already written to the
+    /// database stays, along with the position it was fetched up to, so the next fetch goes on from
+    /// there.
+    ///
+    /// The engines to cancel are chosen before this method returns: the running ones, and any that
+    /// ``stop()`` dropped with an operation still in flight. They are kept alive until the
+    /// cancellation is done, so it is safe to call ``stop()`` immediately after, in the same
+    /// synchronous step. Engines created by a later ``start()`` are not affected.
+    ///
+    /// > Important: A record whose save is cancelled is not queued again by SQLiteData, so a cancelled
+    /// send may leave an edit unsent. Prefer to call this method while ``isSendingChanges`` is
+    /// `false`.
+    ///
+    /// - Returns: A task that finishes once CloudKit has taken the request. As `CKSyncEngine`
+    ///   documents, operations can still complete after that. ``isFetchingChanges`` turns `false`
+    ///   when the fetch itself has ended.
+    @discardableResult
+    public func cancelOperations() -> Task<Void, Never> {
+      let stopped = stoppedSyncEngines.withValue { $0.compactMap(\.syncEngine) }
+      let syncEngines = runningSyncEngines + stopped
+      return Task {
+        await withTaskGroup(of: Void.self) { group in
+          for syncEngine in syncEngines {
+            group.addTask { await syncEngine.cancelOperations() }
+          }
+        }
+      }
+    }
+
+    private var runningSyncEngines: [any SyncEngineProtocol] {
+      syncEngines.withValue {
+        $0.isRunning ? [$0.private, $0.shared].compactMap(\.self) : []
       }
     }
 
@@ -2823,6 +2874,11 @@
       }
       return `shared`
     }
+  }
+
+  @available(iOS 17, macOS 14, tvOS 17, watchOS 10, *)
+  private struct WeakSyncEngine: Sendable {
+    weak var syncEngine: (any SyncEngineProtocol)?
   }
 
   @available(iOS 17, macOS 14, tvOS 17, watchOS 10, *)

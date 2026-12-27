@@ -11,6 +11,8 @@
     package let state: MockSyncEngineState
     package let _fetchChangesScopes = LockIsolated<[CKSyncEngine.FetchChangesOptions.Scope]>([])
     package let _acceptedShareMetadata = LockIsolated<Set<ShareMetadata>>([])
+    package let _cancelOperationsCount = LockIsolated(0)
+    package let _onCancelOperations = LockIsolated<@Sendable () async -> Void>({})
 
     package init(
       database: MockCloudDatabase,
@@ -128,6 +130,8 @@
     }
 
     package func cancelOperations() async {
+      _cancelOperationsCount.withValue { $0 += 1 }
+      await _onCancelOperations.value()
     }
   }
 
